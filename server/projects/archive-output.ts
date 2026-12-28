@@ -65,7 +65,8 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
 
 /** The input a run compares edit sources with: connected pictures in canvas order, then the node's own. */
 function firstImageInput(canvas: CanvasDocument, node: CanvasNode): AssetRef | undefined {
-  const sources = new Set((canvas.edges ?? []).filter(edge => edge.target === node.id).map(edge => edge.source));
+  const edges = Array.isArray(canvas.edges) ? canvas.edges : [];
+  const sources = new Set(edges.filter(edge => edge?.target === node.id).map(edge => edge.source));
   const connected = canvas.nodes.filter(({ id }) => sources.has(id)).flatMap(source => connectedImageAssets(source, 'image') ?? []);
   return [...connected, ...(node.data.inputAssets ?? [])].find(ref => ref.kind === 'image');
 }
@@ -89,7 +90,7 @@ export function linkEditSources(stored: CanvasDocument, packaged: CanvasDocument
       const shared = inlined.get(`${mask.sourceProjectId}:${mask.source}`)?.targetRelPath;
       // Archives drop the owner. Without it, an unpackaged source could match a local file with the same path.
       const unmatched = mask.sourceProjectId && mask.sourceProjectId !== stored.projectId ? '' : mask.source;
-      const source = maskMatches && target ? target.relativePath : shared ?? unmatched;
+      const source = maskMatches && target && !target.sourceProjectId ? target.relativePath : shared ?? unmatched;
       data.imageMask = { ...mask, source, sourceProjectId: undefined, route: '' };
     };
   });

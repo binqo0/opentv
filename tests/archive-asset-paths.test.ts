@@ -298,7 +298,7 @@ test('a stale entity path below a regular file does not abort lightweight export
 const mask = { relativePath: 'assets/mask.png', imageCount: 1, route: 'relay' };
 const picture = { x: 0, y: 0, width: 1, height: 1 };
 
-/** The run check itself. Archives drop the mask route, so bind it again as the user would. */
+/** The run check itself. Archives drop the mask route, so put one back to reach the source comparison. */
 async function editInputs(store: ProjectStore, projectId: string, data: CanvasNodeData, ref: AssetRef) {
   const file = await store.resolveAssetAbsolutePath(ref.sourceProjectId ?? projectId, ref.relativePath);
   const node = { id: 'edit', type: 'image' as const, position: { x: 0, y: 0 },
@@ -390,3 +390,32 @@ test('a mask drawn for another project\'s image does not attach to a local file 
   const { project: { id }, canvas: { nodes: [{ data }] } } = await importProjectZip(store, buffer);
   await assert.rejects(editInputs(store, id, data, data.inputAssets![0]), /reattach the PNG mask/);
 });
+
+test('a mask for a missing shared image does not attach to a local file with the same path', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const { project: other } = await store.createProject({ name: 'Other' });
+  const relativePath = 'assets/hero.png';
+  await writeFile(path.join(project.rootDir, relativePath), makeValidPng(255, 0, 0));
+  await writeFile(path.join(project.rootDir, mask.relativePath), makeValidPng(0, 0, 0));
+  const local: AssetRef = { id: 'hero', name: 'Hero', kind: 'image', relativePath, createdAt: project.createdAt };
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{ id: 'edit', type: 'image', position: { x: 0, y: 0 }, data: {
+    label: 'Edit', nodeType: 'image', status: 'idle', providerId: 'relay', model: 'edit', mode: 'image-to-image',
+    inputAssets: [{ ...local, sourceProjectId: other.id }, local],
+    imageMask: { ...mask, source: relativePath, sourceProjectId: other.id },
+  } }] });
+  const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+  const { project: { id }, canvas: { nodes: [{ data }] } } = await importProjectZip(store, buffer);
+  await assert.rejects(editInputs(store, id, data, local), /reattach the PNG mask/);
+});
+
+for (const edges of [{}, [null]]) {
+  test('malformed edges do not stop an export with edit settings: ' + JSON.stringify(edges), async t => {
+    const { store, project, save } = await editFixture(t, false, 'assets/desktop.ini');
+    await save({ imageExpand: { source: 'assets/desktop.ini', picture } });
+    const file = path.join(project.rootDir, project.canvases![0].file);
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')), edges }));
+    const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+    const { data } = (await importProjectZip(store, buffer)).canvas.nodes[0];
+    assert.equal(data.imageExpand?.source, data.inputAssets![0].relativePath);
+  });
+}
