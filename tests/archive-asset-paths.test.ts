@@ -7,6 +7,8 @@ import JSZip from 'jszip';
 import { makeValidPng } from './fixtures/media.ts';
 import { exportProjectZip, importProjectZip } from '../server/projects/archive.ts';
 import { ProjectStore } from '../server/projects/store.ts';
+import { resolveEditInputs } from '../server/workflows/image-inputs.ts';
+import type { AssetRef, CanvasNodeData } from '../shared/types.ts';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'archive-paths-'));
@@ -291,4 +293,100 @@ test('a stale entity path below a regular file does not abort lightweight export
   const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
   const zip = await JSZip.loadAsync(buffer);
   assert.equal(await zip.file(/\/cover\.png$/)[0].async('string'), 'cover');
+});
+
+const mask = { relativePath: 'assets/mask.png', imageCount: 1, route: 'relay' };
+const picture = { x: 0, y: 0, width: 1, height: 1 };
+
+/** The run check itself. Archives drop the mask route, so bind it again as the user would. */
+async function editInputs(store: ProjectStore, projectId: string, data: CanvasNodeData, ref: AssetRef) {
+  const file = await store.resolveAssetAbsolutePath(ref.sourceProjectId ?? projectId, ref.relativePath);
+  const node = { id: 'edit', type: 'image' as const, position: { x: 0, y: 0 },
+    data: { ...data, imageMask: data.imageMask && { ...data.imageMask, route: mask.route } } };
+  return resolveEditInputs(store, projectId, node, { path: file, ref }, new Set([file]));
+}
+
+async function editFixture(t: TestContext, shared: boolean, relativePath: string, file = relativePath) {
+  const { store, project, canvas } = await fixture(t);
+  const source = shared ? (await store.createProject({ name: 'Source' })).project : project;
+  const png = makeValidPng(0, 128, 255);
+  await writeFile(path.join(source.rootDir, file), png);
+  await writeFile(path.join(project.rootDir, mask.relativePath), makeValidPng(0, 0, 0));
+  const ref: AssetRef = { id: 'hero', name: 'Hero', kind: 'image', relativePath, createdAt: source.createdAt,
+    ...(shared && { sourceProjectId: source.id }) };
+  const save = (settings: Partial<CanvasNodeData>, connected = false) => store.updateCanvas(project.id, canvas.id, {
+    nodes: [
+      { id: 'edit', type: 'image', position: { x: 0, y: 0 }, data: { label: 'Edit', nodeType: 'image', status: 'idle',
+        providerId: 'relay', model: 'edit', mode: 'image-to-image', ...(!connected && { inputAssets: [ref] }), ...settings } },
+      ...(connected ? [{ id: 'hero', type: 'image' as const, position: { x: 0, y: 0 },
+        data: { label: 'Hero', nodeType: 'image' as const, status: 'completed' as const, outputAssets: [ref] } }] : []),
+    ],
+    edges: connected ? [{ id: 'link', source: 'hero', target: 'edit' }] : [],
+  });
+  return { store, project, source, ref, png, save };
+}
+
+for (const setting of ['mask', 'expansion'] as const) {
+  for (const [name, shared, relativePath, file, connected] of [
+    ['a leading space', false, ' assets/hero.png', 'assets/hero.png', false],
+    ['a trailing space', false, 'assets/hero.png ', 'assets/hero.png', false],
+    ['a shared image', true, 'assets/hero.png', 'assets/hero.png', false],
+    ['a padded shared image', true, ' assets/hero.png ', 'assets/hero.png', false],
+    ['a renamed file', false, 'assets/desktop.ini', 'assets/desktop.ini', false],
+    ['a renamed shared file', true, 'assets/desktop.ini', 'assets/desktop.ini', false],
+    ['a renamed file from a connected node', false, 'assets/desktop.ini', 'assets/desktop.ini', true],
+  ] as const) {
+    test(`lightweight ${setting} follows its first input through two exports: ${name}`, async t => {
+      const { store, project, source, png, save } = await editFixture(t, shared, relativePath, file);
+      await save(setting === 'mask'
+        ? { imageMask: { ...mask, source: relativePath, ...(shared && { sourceProjectId: source.id }) } }
+        : { imageExpand: { source: relativePath, picture } }, connected);
+      let current = project;
+      for (let round = 0; round < 2; round++) {
+        const { buffer } = await exportProjectZip(store, current.id, { mode: 'lightweight' });
+        if (shared && !round) await rm(source.rootDir, { recursive: true });
+        await rm(current.rootDir, { recursive: true });
+        const imported = await importProjectZip(store, buffer);
+        current = imported.project;
+        const [{ data }, upstream] = imported.canvas.nodes;
+        const first = (connected ? upstream.data.outputAssets : data.inputAssets)![0];
+        assert.deepEqual(await readFile(await store.resolveAssetAbsolutePath(current.id, first.relativePath)), png);
+        const { resolvedMask, expandInput } = await editInputs(store, current.id, data, first);
+        if (setting === 'mask') {
+          assert.equal(data.imageMask?.source, first.relativePath);
+          assert.deepEqual(await readFile(resolvedMask!.path), makeValidPng(0, 0, 0));
+        } else {
+          assert.deepEqual(expandInput?.expand, { source: first.relativePath, picture });
+        }
+      }
+    });
+  }
+}
+
+for (const [name, shared, relativePath] of [
+  ['padded', false, ' assets/hero.png '], ['shared', true, 'assets/hero.png'], ['renamed', false, 'assets/desktop.ini'],
+] as const) {
+  test(`lightweight exports keep rejecting edit sources that never matched a ${name} first input`, async t => {
+    const { store, project, save } = await editFixture(t, shared, relativePath, relativePath.trim());
+    const source = 'assets/other.png';
+    await writeFile(path.join(project.rootDir, source), makeValidPng(255, 0, 0));
+    await save({ imageMask: { ...mask, source }, imageExpand: { source, picture } });
+    const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+    assert.equal((await JSZip.loadAsync(buffer)).file(/\/other\.png$/).length, 0);
+    const { project: { id }, canvas: { nodes: [{ data }] } } = await importProjectZip(store, buffer);
+    assert.equal(data.imageExpand?.source, source);
+    await assert.rejects(editInputs(store, id, data, data.inputAssets![0]), /reattach the PNG mask/);
+    const { expandInput } = await editInputs(store, id, { ...data, imageMask: undefined }, data.inputAssets![0]);
+    assert.equal(expandInput, undefined);
+  });
+}
+
+test('a mask drawn for another project\'s image does not attach to a local file with the same path', async t => {
+  const { store, project, ref, save } = await editFixture(t, false, 'assets/hero.png');
+  const { project: other } = await store.createProject({ name: 'Other' });
+  await writeFile(path.join(other.rootDir, ref.relativePath), makeValidPng(255, 0, 0));
+  await save({ imageMask: { ...mask, source: ref.relativePath, sourceProjectId: other.id } });
+  const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+  const { project: { id }, canvas: { nodes: [{ data }] } } = await importProjectZip(store, buffer);
+  await assert.rejects(editInputs(store, id, data, data.inputAssets![0]), /reattach the PNG mask/);
 });

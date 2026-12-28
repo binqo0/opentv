@@ -1,7 +1,7 @@
 import { cloneConnections } from './clone-connections.ts';
 import { visitCanvasMedia } from './canvas-assets.ts';
 import { copyFile, link, mkdir, rm, readdir, readFile, realpath, stat, inLibrary } from './project-files.ts';
-import { collectCanvasReferencedPaths, collectSafePaths, compression, compressedStream, lightweightAssets, resolvePaddedAsset } from './archive-output.ts';
+import { collectCanvasReferencedPaths, collectSafePaths, compression, compressedStream, lightweightAssets, linkEditSources, resolvePaddedAsset } from './archive-output.ts';
 import { isWorkflowSource } from '../../shared/media-refs.ts';
 import { BRAND } from '../../shared/brand.ts';
 import type { ZipFile } from 'yauzl';
@@ -345,7 +345,7 @@ async function projectArchive(
   const listedCanvasFiles = new Set(project.canvases?.map((ref) => ref.file));
   const canvasRelFiles = await listCanvasRelFiles(project.rootDir, listedCanvasFiles);
   const processedCanvasFiles = new Set<string>();
-  const processedCanvases: Array<{ rel: string; canvas: CanvasDocument }> = [];
+  const processedCanvases: Array<{ rel: string; canvas: CanvasDocument; relinkEdits: () => void }> = [];
   const assets = lightweightAssets(store, projectId);
   if (mode === 'lightweight') {
     assets.add(project, 'coverAssetPath');
@@ -400,7 +400,7 @@ async function projectArchive(
     }
     const processedCanvas: CanvasDocument = { ...normalized, nodes: updatedNodes };
     if (mode === 'lightweight') collectCanvasReferencedPaths(processedCanvas, assets.add);
-    processedCanvases.push({ rel, canvas: processedCanvas });
+    processedCanvases.push({ rel, canvas: processedCanvas, relinkEdits: linkEditSources(normalized, processedCanvas, inlinedAssets) });
     processedCanvasFiles.add(rel);
   }
   const interactiveRecords = await collectInteractiveArchiveRecords(project.rootDir, mode === 'lightweight' ? assets.add : undefined, signal);
@@ -465,13 +465,8 @@ async function projectArchive(
   }
 
   const missingAssets: MissingArchiveAsset[] = [];
-  for (const { rel, canvas } of processedCanvases) {
-    for (const { data } of canvas.nodes) {
-      const mask = data.imageMask;
-      if (!mask) continue;
-      const local = inlinedAssets.get(`${mask.sourceProjectId}:${mask.source}`);
-      data.imageMask = { ...mask, source: local?.targetRelPath ?? mask.source, sourceProjectId: undefined, route: '' };
-    }
+  for (const { rel, canvas, relinkEdits } of processedCanvases) {
+    relinkEdits();
     checkCanvasAssets(canvas, name => !!rootFolder.file(name), missingAssets);
     rootFolder.file(rel, serialize(canvas));
   }

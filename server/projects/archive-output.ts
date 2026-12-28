@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readdir, stat } from 'node:fs/promises';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
-import type { CanvasDocument } from '../../shared/types.ts';
+import { connectedImageAssets } from '../../shared/canvas-inputs.ts';
+import type { AssetRef, CanvasDocument, CanvasNode } from '../../shared/types.ts';
 import { archiveFileTarget, isArchiveMetadata } from './archive-reader.ts';
 import type { ProjectStore } from './store.ts';
 
@@ -60,6 +61,39 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
       }
     }
   }
+}
+
+/** The input a run compares edit sources with: connected pictures in canvas order, then the node's own. */
+function firstImageInput(canvas: CanvasDocument, node: CanvasNode): AssetRef | undefined {
+  const sources = new Set((canvas.edges ?? []).filter(edge => edge.target === node.id).map(edge => edge.source));
+  const connected = canvas.nodes.filter(({ id }) => sources.has(id)).flatMap(source => connectedImageAssets(source, 'image') ?? []);
+  return [...connected, ...(node.data.inputAssets ?? [])].find(ref => ref.kind === 'image');
+}
+
+/**
+ * Finds the mask and expansion sources that match their first input in the stored canvas. Call it before paths
+ * are resolved, and the returned function afterwards, to point them at the path that input has in the archive.
+ */
+export function linkEditSources(stored: CanvasDocument, packaged: CanvasDocument, inlined: ReadonlyMap<string, { targetRelPath: string }>) {
+  const updates = stored.nodes.flatMap((node, i) => {
+    const { imageMask: mask, imageExpand: expand } = node.data;
+    if (!mask && !expand) return [];
+    const first = firstImageInput(stored, node);
+    const { data } = packaged.nodes[i];
+    const target = firstImageInput(packaged, packaged.nodes[i]);
+    const expandMatches = expand?.source === first?.relativePath;
+    const maskMatches = mask?.source === first?.relativePath && mask?.sourceProjectId === first?.sourceProjectId;
+    return () => {
+      if (expand && expandMatches && target) data.imageExpand = { ...expand, source: target.relativePath };
+      if (!mask) return;
+      const shared = inlined.get(`${mask.sourceProjectId}:${mask.source}`)?.targetRelPath;
+      // Archives drop the owner. Without it, an unpackaged source could match a local file with the same path.
+      const unmatched = mask.sourceProjectId && mask.sourceProjectId !== stored.projectId ? '' : mask.source;
+      const source = maskMatches && target ? target.relativePath : shared ?? unmatched;
+      data.imageMask = { ...mask, source, sourceProjectId: undefined, route: '' };
+    };
+  });
+  return () => { for (const update of updates) update(); };
 }
 
 export function lightweightAssets(store: ProjectStore, projectId: string) {
