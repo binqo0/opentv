@@ -839,10 +839,10 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
         const { model, max_tokens, max_completion_tokens } = body;
         limits.push([max_completion_tokens, max_tokens]);
         models.push(model);
-        if (model === 'reasoner' && 'reasoning_effort' in body) {
+        if ((model === 'reasoner' || id.startsWith('strict-')) && 'reasoning_effort' in body) {
           return res.writeHead(400).end('reasoning_effort is not supported');
         }
-        if (model === 'reasoner-effort') {
+        if (model === 'reasoner-effort' || id === 'openai') {
           efforts.push(body.reasoning_effort);
         }
         if (model === 'no-credit') return res.writeHead(402).end('private response');
@@ -952,6 +952,20 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
       });
       assert.deepEqual(proxy.models, ids);
       assert.equal(typeof proxy.efforts[0], 'string');
+    });
+    await t.test('default models missing from the catalog omit reasoning_effort unless the provider supports it', async t => {
+      for (const [id, catalog, model] of [
+        ['strict-empty', [], 'o3'],
+        ['strict-missing', ['listed'], 'gpt-5'],
+        ['openai', ['listed'], 'gpt-5'],
+      ] as Array<[string, string[], string]>) await t.test(id, async () => {
+        const proxy = await provider('openai-compatible', catalog, id);
+        await handle.providers.upsertProvider({ id, defaultTextModel: model });
+        await send(agentProviderModelId(id, model), 'openai-compatible');
+        assert.deepEqual(proxy.models, [model]);
+        assert.deepEqual(proxy.efforts.map(effort => typeof effort), id === 'openai' ? ['string'] : []);
+        await handle.providers.upsertProvider({ id, enabled: false });
+      });
     });
     await t.test('OPEND-7132: reselecting a disabled text provider starts a separate conversation', async t => {
       const custom = await provider('openai-compatible', ['private-text'], 'studio');

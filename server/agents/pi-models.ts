@@ -103,7 +103,10 @@ async function compatibleSources(providers: ProviderService): Promise<AgentModel
             };
           });
           if (p.defaultTextModel && !rows.some(row => row.id === p.defaultTextModel)) {
-            models.unshift(modelInfo({ id: p.defaultTextModel, default: true }));
+            models.unshift({
+              ...modelInfo({ id: p.defaultTextModel, default: true }),
+              supportsReasoningEffort: defaultReasoningEffort,
+            });
           }
           return models;
         },
